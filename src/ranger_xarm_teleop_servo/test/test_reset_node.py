@@ -25,11 +25,12 @@ import math
 
 from action_msgs.msg import GoalInfo, GoalStatus, GoalStatusArray
 from action_msgs.srv import CancelGoal
-from geometry_msgs.msg import PoseStamped
+from geometry_msgs.msg import PoseStamped, TwistStamped
+from nav_msgs.msg import Odometry
 import pytest
 from ranger_xarm_teleop_interfaces.msg import (ArmOwner, EpisodeState, InputStatus, ResetState,
                                                ResetWatchdog, TeleopState)
-from ranger_xarm_teleop_servo import reset_node, reset_watchdog_node
+from ranger_xarm_teleop_servo import base_rest, reset_node, reset_watchdog_node
 from ranger_xarm_teleop_servo.reset_node import ResetNode, StartupRefused
 from ranger_xarm_teleop_servo.reset_watchdog_node import ResetWatchdogNode
 from ranger_xarm_teleop_servo.session import ARM_JOINTS, OWNER_MOVEIT, OWNER_TELEOP
@@ -558,3 +559,121 @@ def test_the_watchdog_leaves_a_silent_node_without_a_goal_alone(dog):
     harmless = len(d.cancel.requests)
     d.run(1.0, beat=False)
     assert len(d.cancel.requests) == harmless
+
+
+# ---- G-16: the base by the reset node's own reading (resetrest) ----
+
+BASE_TOPICS = {'/odom', '/teleop/base/cmd_vel'}
+
+
+def odometry(v=0.0, wz=0.0):
+    msg = Odometry()
+    msg.twist.twist.linear.x, msg.twist.twist.angular.z = v, wz
+    return msg
+
+
+def command(vx):
+    msg = TwistStamped()
+    msg.twist.linear.x = vx
+    return msg
+
+
+def with_base(r, v=0.0, cmd=None):
+    """Deliver odometry (``v`` m/s; None: none) and a base command with every cycle's world."""
+    r.base_v, r.base_cmd = v, cmd
+    world = r.world
+
+    def fed():
+        world()
+        if r.base_v is not None:
+            r.node._on_base_odom(odometry(r.base_v))
+        if r.base_cmd is not None:
+            r.node._on_base_cmd(command(r.base_cmd))
+    r.world = fed
+    return r
+
+
+def subscribed(r):
+    return {sub.topic_name for sub in r.node.subscriptions}
+
+
+def test_with_base_driving_off_nothing_of_the_base_is_heard_or_declared(rig):
+    """INV-4: off, no base subscription, no base parameter, no view of the base."""
+    r = rig()
+    assert not subscribed(r) & BASE_TOPICS
+    assert not r.node.has_parameter('base_odom_topic')
+    assert r.node.base_rest is None and r.node.world(r.clock.t).base is None
+
+
+def test_with_base_driving_on_it_hears_the_base_and_publishes_or_asks_nothing_new(rig):
+    """INV-4, INV-5: the two base topics are the only new subscriptions; nothing to the base."""
+    off, on = rig(), rig(base_driving=True)
+    assert subscribed(on) - subscribed(off) == BASE_TOPICS
+    published = [{p.topic_name for p in r.node.publishers} for r in (on, off)]
+    assert published[0] == published[1]
+    assert {c.srv_name for c in on.node.clients} == {c.srv_name for c in off.node.clients}
+
+
+def test_the_odometry_topic_is_a_parameter_with_the_arms_name(rig):
+    r = rig(base_driving=True, base_odom_topic='/other/odom')
+    assert '/other/odom' in subscribed(r) and '/odom' not in subscribed(r)
+
+
+def test_the_rule_is_base_rests_own_values(rig):
+    """INV-3: the watches are base_rest's defaults, as the arm's node's are (its own test)."""
+    r = rig(base_driving=True)
+    assert r.node.base_rest.params == base_rest.RestParams()
+    assert r.node.base_commands.fresh_s == base_rest.CommandWatch().fresh_s
+
+
+def test_no_odometry_refuses_as_unknown(rig):
+    r = rig(base_driving=True)
+    r.hold(1.2, 0.0)
+    r.hold(0.6)
+    assert r.state().reason == ResetState.REASON_BASE_UNKNOWN and not r.action.goals
+    assert 'no odometry yet' in r.state().reason_text
+
+
+REFUSED_BY = [(0.05, None, '(base moving; odometry 0.050'), (0.0, 0.1, '; commanded')]
+
+
+@pytest.mark.parametrize('v, cmd, words', REFUSED_BY)
+def test_a_moving_or_commanded_base_refuses(rig, v, cmd, words):
+    r = with_base(rig(base_driving=True), v=v, cmd=cmd)
+    r.hold(1.2, 0.0)
+    r.hold(0.6)
+    assert r.state().state == ResetState.STATE_REFUSED
+    assert r.state().reason == ResetState.REASON_BASE_MOVING and not r.action.goals
+    assert words in r.state().reason_text
+
+
+def test_a_base_at_rest_lets_the_goal_go(rig):
+    r = with_base(rig(base_driving=True), v=0.0)
+    goal_id, _, _, _ = r.goal()
+    assert any(goal_id)
+
+
+@pytest.mark.parametrize('change, reason', [
+    ({'base_v': 0.05}, ResetState.REASON_BASE_MOVED),
+    ({'base_cmd': 0.1}, ResetState.REASON_BASE_MOVED),
+    ({'base_v': None}, ResetState.REASON_BASE_LOST),
+], ids=['moves', 'commanded', 'odometry_lost'])
+def test_the_base_leaving_rest_mid_motion_cancels_by_the_goals_own_id(rig, change, reason):
+    r = with_base(rig(base_driving=True), v=0.0)
+    goal_id, _, _ = r.moving()
+    for name, value in change.items():
+        setattr(r, name, value)
+    r.hold(0.3)
+    assert r.state().state == ResetState.STATE_STOPPING, r.state().reason_text
+    assert r.state().reason == reason and cancels(r, goal_id)
+
+
+def test_an_odometry_gap_seen_only_after_it_is_named_odometry_lost(rig):
+    """A stall of this node: the queued odometry arrives after a gap; the stillness restarts."""
+    r = with_base(rig(base_driving=True), v=0.0)
+    goal_id, _, _ = r.moving()
+    r.clock.t += 0.3                                # no cycle and no callback for 0.3 s
+    r.node._on_base_odom(odometry(0.0))
+    r.step(1.0)
+    assert r.state().reason == ResetState.REASON_BASE_LOST and cancels(r, goal_id)
+    assert 'broke its stillness' in r.state().reason_text, r.state().reason_text

@@ -26,6 +26,9 @@ Heard
   /teleop/state, /teleop/mux/owner, /teleop/episode/state, /joint_states, /robot_description
   /teleop/reset/watchdog          the watchdog's sign of life (no goal without a fresh one)
   /move_action                    status and feedback of the goal
+  With base driving on only (G-16, G-19), the base's motion by the arm's rule:
+  ``base_odom_topic`` (/odom)     odometry (``base_rest.RestWatch``)
+  /teleop/base/cmd_vel            the base command (``base_rest.CommandWatch``), read only
 Published
   /teleop/reset/state             ResetState, 10 Hz and on change
   /teleop/reset/heartbeat         ResetHeartbeat, 50 Hz, naming the goal while one is out
@@ -37,6 +40,7 @@ it by its id even if this node dies before the answer comes. Run it with a singl
 executor (the input pairing has no lock).
 """
 
+import math
 import sys
 import time
 from typing import Dict, Optional
@@ -44,20 +48,23 @@ import uuid
 
 from action_msgs.msg import GoalStatusArray
 from action_msgs.srv import CancelGoal
-from geometry_msgs.msg import PoseStamped
+from geometry_msgs.msg import PoseStamped, TwistStamped
 from moveit_msgs.action import MoveGroup
 from moveit_msgs.msg import Constraints, JointConstraint
+from nav_msgs.msg import Odometry
 from ranger_xarm_teleop_bridge.topics import (HEAD_POSE_TOPIC, JOY_TOPIC, POSE_TOPICS,
                                               STATUS_QOS, STATUS_TOPIC)
 from ranger_xarm_teleop_interfaces.msg import (ArmOwner, EpisodeState, InputStatus,
                                                ResetHeartbeat, ResetState, ResetWatchdog,
                                                TeleopState)
+from ranger_xarm_teleop_servo import base_rest
 from ranger_xarm_teleop_servo import reset as rs
 from ranger_xarm_teleop_servo.input_frames import FrameAssembler, PAIR_WAIT_S, stamp_key
 from ranger_xarm_teleop_servo.session import ARM_JOINTS
 from ranger_xarm_teleop_servo.simcheck import NotASimulator, require_simulator
-from ranger_xarm_teleop_servo.teleop_node import (INPUT_JOY_QOS, INPUT_POSE_QOS, LATCHED_QOS,
-                                                  OWNER_TOPIC, pose_of, STATE_TOPIC)
+from ranger_xarm_teleop_servo.teleop_node import (BASE_CMD_TOPIC, INPUT_JOY_QOS, INPUT_POSE_QOS,
+                                                  LATCHED_QOS, OWNER_TOPIC, pose_of,
+                                                  STATE_TOPIC)
 import rclpy
 from rclpy.action import ActionClient
 from rclpy.clock import Clock, ClockType
@@ -174,6 +181,17 @@ class ResetNode(Node):
                                  LATCHED_QOS)
         self.create_subscription(GoalStatusArray, f'{MOVE_ACTION}/_action/status',
                                  self._on_goal_status, qos_profile_action_status_default)
+        # G-16: with base driving on, the base by the arm's rule and values, from this node's own
+        # subscriptions (as the arm's node: the same watches, topic names and depths). Read only.
+        self.base_rest: Optional[base_rest.RestWatch] = None
+        self.base_commands: Optional[base_rest.CommandWatch] = None
+        self.base_odom = (math.nan, math.nan)           # newest odometry: speed, turning rate
+        if params.base_driving:
+            odom_topic = str(p('base_odom_topic', '/odom').value)
+            self.base_rest = base_rest.RestWatch(base_rest.RestParams())
+            self.base_commands = base_rest.CommandWatch()
+            self.create_subscription(Odometry, odom_topic, self._on_base_odom, 50)
+            self.create_subscription(TwistStamped, BASE_CMD_TOPIC, self._on_base_cmd, 10)
         self.state_pub = self.create_publisher(ResetState, RESET_STATE_TOPIC, RESET_STATE_QOS)
         self.beat_pub = self.create_publisher(ResetHeartbeat, HEARTBEAT_TOPIC, LIVENESS_QOS)
         self.beat_seq = 0
@@ -195,6 +213,15 @@ class ResetNode(Node):
             f'{params.speed_scaling:g}; control: right thumbstick pulled back past '
             f'{params.press_threshold:g}, held above {params.hold_threshold:g}, dwell '
             f'{params.dwell_s:g} s')
+        if params.base_driving:
+            rule = self.base_rest.params
+            self.get_logger().info(
+                'reset: base driving on (G-16): starts only with the base at rest by '
+                f'{odom_topic} and {BASE_CMD_TOPIC} (still {rule.window_s:g} s below '
+                f'{rule.linear_mps:g} m/s and {rule.turn_rps:g} rad/s, newest at most '
+                f'{rule.fresh_s:g} s old; a nonzero command at most '
+                f'{self.base_commands.fresh_s:g} s old is moving); a base that moves, is '
+                'commanded or loses its odometry stops it')
 
     # ---- input ----
 
@@ -248,6 +275,25 @@ class ResetNode(Node):
         self.joints = tuple(float(positions[name]) for name in self.joint_names)
         self.seen['/joint_states'] = now
         self.reset.on_joints(now, positions)
+
+    def _on_base_odom(self, msg: Odometry) -> None:
+        t = msg.twist.twist
+        self.base_rest.add(time.monotonic(), t.linear.x, t.linear.y, t.angular.z)
+        self.base_odom = (math.hypot(t.linear.x, t.linear.y), abs(t.angular.z))
+
+    def _on_base_cmd(self, msg: TwistStamped) -> None:
+        t = msg.twist
+        self.base_commands.on_command(time.monotonic(), t.linear.x, t.linear.y, t.angular.z)
+
+    def base_view(self, now: float) -> Optional[rs.BaseView]:
+        """Return the base as this node reads it (None with base driving off)."""
+        if self.base_rest is None:
+            return None
+        watch = self.base_rest
+        return rs.BaseView(state=base_rest.motion(watch, self.base_commands, now),
+                           commanded=self.base_commands.commanded(now),
+                           restart=watch.restart, gap_s=watch.restart_gap_s,
+                           speed=self.base_odom[0], turn=self.base_odom[1], age=watch.age(now))
 
     def _on_description(self, msg: String) -> None:
         try:
@@ -364,7 +410,8 @@ class ResetNode(Node):
             episode_running=EPISODE_TOPIC in self.seen or self.publishers_seen[EPISODE_TOPIC],
             watchdog_alive=alive, watchdog_stopping=alive and stopping, watchdog_goal=goal,
             moveit_ready=self.moveit_ready,
-            joints=self.joints if self._fresh('/joint_states', JOINTS_FRESH_S, now) else None)
+            joints=self.joints if self._fresh('/joint_states', JOINTS_FRESH_S, now) else None,
+            base=self.base_view(now))
 
     def watchdog_alive(self, now: float) -> bool:
         """Return True while the watchdog's sign of life is fresh and echoes this node's beat."""

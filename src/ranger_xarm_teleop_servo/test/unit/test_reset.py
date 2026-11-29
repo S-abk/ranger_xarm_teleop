@@ -23,6 +23,7 @@ from types import SimpleNamespace as NS
 
 import pytest
 
+from ranger_xarm_teleop_servo import base_rest
 from ranger_xarm_teleop_servo import reset as rs
 from ranger_xarm_teleop_servo.session import ARM_JOINTS, OWNER_MOVEIT, OWNER_TELEOP
 
@@ -61,10 +62,13 @@ class Rig:
         self.seq = 0
         self.session = 1
         self.q = list(START)
+        # With base driving on, a base at rest (G-16); off, no view of the base, as before.
+        base = (rs.BaseView(state=base_rest.AT_REST, speed=0.0, turn=0.0, age=0.01)
+                if params.get('base_driving') else None)
         self.world = rs.World(now=self.now, since_start=60.0, enabled=True, simulator=True,
                               owner=OWNER_MOVEIT, armed=False, teleop_running=True,
                               episode=IDLE_EPISODE, episode_running=True, watchdog_alive=True,
-                              moveit_ready=True, joints=tuple(self.q))
+                              moveit_ready=True, joints=tuple(self.q), base=base)
         self.sent = []
 
     def joints(self):

@@ -27,6 +27,7 @@ from geometry_msgs.msg import TwistStamped
 from nav_msgs.msg import Odometry
 import pytest
 from ranger_xarm_teleop_interfaces.msg import TeleopState
+from ranger_xarm_teleop_servo.base_rest import CommandWatch, RestParams
 from ranger_xarm_teleop_servo.teleop_node import StartupRefused, TeleopNode
 from ranger_xarm_teleop_bridge.bridge_node import BridgeNode  # noqa: I100
 import rclpy
@@ -204,3 +205,10 @@ def test_a_fresh_nonzero_base_command_holds_the_clutch(base):
     h.play('clutch_line')
     assert not h.targets
     assert TeleopState.HOLD_BASE_MOVING in holds(h)
+
+
+def test_the_rest_rule_is_base_rests_own_values(base):
+    """INV-3 (resetrest): the arm's watches are base_rest's defaults, as the reset node's are."""
+    h = base()
+    assert h.node.base_rest.params == RestParams()
+    assert h.node.base_commands.fresh_s == CommandWatch().fresh_s

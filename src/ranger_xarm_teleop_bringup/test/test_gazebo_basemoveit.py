@@ -22,25 +22,35 @@ and executes. The box test is the regression test for Servo following move_group
 scene on a base path (before, Servo rejected it and saw no scene object): the same box, given in
 the arm's base frame and then in ``odom`` after the drive, makes Servo slow the arm before
 contact, and the teleop node releases it.
+
+The reset and the base at rest (G-16, resetrest): a pull while the base still rolls after a
+drive is refused, and a pull once it rests starts. The last tests stop the base node (it sends
+its zero and leaves) so that the test is the only publisher of the base commands, then show
+that a command, a motion and lost odometry each stop a reset in motion; the last of them kills
+the simulator's wheel odometry, which nothing restarts. Each case records the odometry's gaps
+and the real-time factor of its window.
 """
 
 import hashlib
 import json
 import math
 import os
+import signal
 import threading
 import time
 
 from base_helpers import BaseWatcher, phase, play
+from geometry_msgs.msg import Twist, TwistStamped
 from moveit_msgs.msg import ServoStatus
 import pytest
 from ranger_xarm_teleop_interfaces.msg import ArmOwner, ResetState, TeleopState
 from ranger_xarm_teleop_record import metadata as md
-from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from ranger_xarm_teleop_servo.base_rest import RestParams
+from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 import rclpy.time
-from reset_helpers import off_ready, ResetWatcher
+from reset_helpers import describe, off_ready, ResetWatcher
 from stack_helpers import (BODY_OBSTACLE, child_environment, INTO_BODY_START,
-                           kill_gz_partition, Process, READY, replay, start_input)
+                           kill_gz_partition, node_pids, Process, READY, replay, start_input)
 from test_mock_record import RecordProbe, wait_for_settled_graph
 from tf2_msgs.msg import TFMessage
 
@@ -50,6 +60,13 @@ pytestmark = pytest.mark.skipif(os.environ.get('TELEOP_TEST_GAZEBO') != '1',
 MOVEIT, MOVEIT_G = 'xarm_xarm6_traj_controller', 'xarm_xarm_gripper_traj_controller'
 FORWARD = (0.0, -1.0)
 TURN = (1.0, 0.0)                # right stick x with the left grip held: turn in place
+SIDEWAYS = (1.0, 0.0)            # left stick x: the robot's right
+PULL = (0.0, 1.0)                # right stick pulled back: the reset's control
+RULE = RestParams()              # the arm's rule for "at rest", which the reset node uses
+COMMANDED = '; commanded'        # the reset's detail when a fresh nonzero command is the cause
+# The base commands as the base node publishes them (reliable, depth 10).
+CMD_QOS = QoSProfile(reliability=ReliabilityPolicy.RELIABLE, history=HistoryPolicy.KEEP_LAST,
+                     depth=10, durability=DurabilityPolicy.VOLATILE)
 OFF = off_ready([0.6, 0.2, 0.2, 0.3, -0.3, 0.4])
 
 
@@ -325,3 +342,223 @@ def test_the_same_box_given_in_odom_after_the_drive_does_the_same(stack):
         probe.remove_scene_box(name + '_odom', frame='odom')
     if 'arm_frame_x' in stack['results']:
         assert abs(x - stack['results']['arm_frame_x']) < 0.003, (x, stack['results'])
+
+
+# ---- the reset and the base at rest (G-16, resetrest) ----
+
+
+def figures(stack, t0, t1=None):
+    """Return the odometry's largest gap and late count, and the real-time factor, in [t0, t1]."""
+    t1 = time.monotonic() if t1 is None else t1
+    odom = [(w, m) for w, m in stack['watch'].since('odom', t0) if w <= t1]
+    if len(odom) < 2:
+        return f'odometry: {len(odom)} samples in the window'
+    walls = [w for w, _ in odom]
+    gaps = [b - a for a, b in zip(walls, walls[1:])]
+    sim = [m.header.stamp.sec + 1e-9 * m.header.stamp.nanosec for _, m in odom]
+    rtf = (sim[-1] - sim[0]) / (walls[-1] - walls[0])
+    text = (f'odometry gap max {1e3 * max(gaps):.0f} ms, over {RULE.fresh_s:g} s: '
+            f'{sum(g > RULE.fresh_s for g in gaps)}; real-time factor {rtf:.2f}')
+    with open(os.path.join(str(stack['logs']), 'resetrest_figures.txt'), 'a',
+              encoding='utf-8') as handle:
+        handle.write(f"{os.environ.get('PYTEST_CURRENT_TEST', '?')}: {text}\n")
+    return text
+
+
+def still(m):
+    t = m.twist.twist
+    return (math.hypot(t.linear.x, t.linear.y) <= RULE.linear_mps
+            and abs(t.angular.z) <= RULE.turn_rps)
+
+
+def at_rest_for_the_reset(stack, timeout=10.0):
+    """
+    Wait until the reset node's own reading must say "at rest", without racing it.
+
+    First the base node's reading (``BaseState.at_rest``), then this test's own odometry: no
+    arrival gap over ``fresh_s`` and every sample still, over ``window_s + fresh_s``. The reset
+    node gets the same samples, later by its delivery delay only: within ``fresh_s`` its window
+    is full by then; beyond it, its odometry is stale by its own rule (refused as unknown, a
+    late-odometry fault this module reports with its figures), never a race between two nodes
+    reaching "at rest" in the same cycle.
+    """
+    watch = stack['watch']
+    stack['probe'].wait_for(lambda: watch.last() is not None and watch.last().at_rest, timeout,
+                            'the base node to read the base at rest')
+    span = RULE.window_s + RULE.fresh_s
+
+    def settled():
+        now = time.monotonic()
+        odom = watch.since('odom', now - span)
+        walls = [now - span] + [w for w, _ in odom] + [now]
+        return (bool(odom) and all(still(m) for _, m in odom)
+                and max(b - a for a, b in zip(walls, walls[1:])) <= RULE.fresh_s)
+    stack['probe'].wait_for(settled, timeout, 'the odometry still and fresh over the window')
+
+
+def off_the_posture(stack):
+    """Disarmed (armed outranks the base), the arm off the posture (so a start plans)."""
+    probe = stack['probe']
+    probe.disarm()
+    probe.move_to(OFF, seconds=4.0)
+    rest(stack['watch'], extra=0.5)
+
+
+def joints_moved(probe, q0):
+    return max(abs(a - b) for a, b in zip(probe.joint_positions(), q0))
+
+
+@pytest.mark.parametrize('name, how', [('forward', {'left': FORWARD}),
+                                       ('sideways', {'left': SIDEWAYS}),
+                                       ('turn', {'right': TURN})])
+def test_a_pull_while_the_base_still_rolls_is_refused_and_a_pull_at_rest_starts(stack, name, how):
+    """
+    The grip released and the stick pulled in the next frame, the base still rolling.
+
+    The rule reads the base moving for at least 0.48 s of wall time after the zero (measured in
+    simulation on this stack), and the refusal latches at the press cycle, so the refusal does
+    not depend on the simulator's speed. The second pull waits as ``at_rest_for_the_reset``
+    says.
+    """
+    probe, resets = stack['probe'], stack['resets']
+    off_the_posture(stack)
+    q0 = probe.joint_positions()
+    before = resets.count()
+    phases = [phase(0.4), phase(2.0, grip=True, **how), phase(2.0, right=PULL), phase(0.5)]
+    start, _, _ = play(stack, f'roll_{name}', phases)
+    _, refused = resets.wait(start, ResetState.STATE_REFUSED, 10.0, after=before)
+    fig = figures(stack, start)
+    assert refused.reason == ResetState.REASON_BASE_MOVING, f'{describe(refused)}; {fig}'
+    assert not resets.goals_since(start), 'a goal went out while the base rolled'
+    assert not resets.first(start, ResetState.STATE_PLANNING), 'it planned'
+    assert joints_moved(probe, q0) < 0.005, 'the arm moved'
+    at_rest_for_the_reset(stack)
+    before = resets.count()
+    pull = [phase(0.4), phase(1.5, right=PULL), phase(0.5)]
+    again, _, _ = play(stack, f'roll_{name}_again', pull)
+    planned = resets.first(again, ResetState.STATE_PLANNING)
+    fig = figures(stack, again)
+    assert planned is not None, (
+        f'no start at rest: {[describe(s) for _, s in resets.since(again)][-3:]}; {fig}')
+    ends = (ResetState.STATE_STOPPED, ResetState.STATE_ARRIVED)
+    stack['probe'].wait_for(lambda: any(s.state in ends for _, s in resets.since(again, before)),
+                            20.0, 'the reset to end')
+    end = next(s for _, s in resets.since(again, before) if s.state in ends)
+    assert end.reason in (ResetState.REASON_RELEASED, ResetState.REASON_REACHED), (
+        f'{describe(end)}; {fig}')
+
+
+def base_node_gone(stack):
+    """Stop the base node (SIGINT: its zero, then it leaves); the test then commands alone."""
+    if stack['results'].get('base_node_gone'):
+        return
+    probe, watch = stack['probe'], stack['watch']
+    environ = f"GZ_PARTITION={stack['env']['GZ_PARTITION']}"
+    pids = node_pids('base_node', environ=environ)
+    assert len(pids) == 1, pids
+    t = time.monotonic()
+    os.kill(pids[0], signal.SIGINT)
+    probe.wait_for(lambda: not node_pids('base_node', environ=environ), 10.0,
+                   'the base node to leave')
+    probe.wait_for(lambda: not probe.node.get_publishers_info_by_topic('/cmd_vel')
+                   and not probe.node.get_publishers_info_by_topic('/teleop/base/cmd_vel'),
+                   10.0, 'no publisher of the base commands')
+    cmds = watch.commands(t)
+    assert not cmds or cmds[-1][1:] == (0.0, 0.0, 0.0), cmds[-3:]
+    stack['twist'] = probe.node.create_publisher(Twist, '/cmd_vel', CMD_QOS)
+    stack['stamped'] = probe.node.create_publisher(TwistStamped, '/teleop/base/cmd_vel', CMD_QOS)
+    me = probe.node.get_name()
+
+    def matched(publisher, topic, nodes):
+        others = {i.node_name for i in probe.node.get_subscriptions_info_by_topic(topic)}
+        return nodes <= others and publisher.get_subscription_count() >= len(others)
+    probe.wait_for(lambda: matched(stack['twist'], '/cmd_vel', set())
+                   and len({i.node_name for i in probe.node.get_subscriptions_info_by_topic(
+                       '/cmd_vel')} - {me}) > 0
+                   and matched(stack['stamped'], '/teleop/base/cmd_vel',
+                               {'reset_node', 'teleop_servo'}), 10.0,
+                   "the base's controller, the arm's and the reset's nodes to match")
+    stack['results']['base_node_gone'] = True
+
+
+def reset_in_motion(stack, name):
+    """Start a reset (a long hold) and wait until it moves; return (start, before, replay)."""
+    resets = stack['resets']
+    off_the_posture(stack)
+    at_rest_for_the_reset(stack)
+    before = resets.count()
+    start, _, process = play(stack, name, [phase(0.4), phase(14.0, right=PULL), phase(0.5)],
+                             wait=False)
+    resets.wait(start, ResetState.STATE_MOVING, 20.0)
+    return start, before, process
+
+
+def send(publisher, make, seconds, period=0.02):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        publisher.publish(make())
+        time.sleep(period)
+
+
+def stop_of(stack, start, reason, process):
+    """Wait for the stop with ``reason``, then for its end (goal ended, joints at rest)."""
+    resets = stack['resets']
+    _, first = resets.wait(start, ResetState.STATE_STOPPING, 5.0)
+    fig = figures(stack, start)
+    assert first.reason == reason, f'{describe(first)}; {fig}'
+    stack['probe'].wait_for(lambda: resets.last().state == ResetState.STATE_STOPPED, 20.0,
+                            f'the stop to end (goal ended, joints at rest); {fig}')
+    process.wait(30.0)
+    return first
+
+
+def test_a_base_command_during_a_reset_stops_it(stack):
+    """A fresh nonzero /teleop/base/cmd_vel, the base itself still: stopped, "commanded"."""
+    base_node_gone(stack)
+    start, _, process = reset_in_motion(stack, 'reset_commanded')
+
+    def forward():
+        msg = TwistStamped()
+        msg.twist.linear.x = 0.1
+        return msg
+    send(stack['stamped'], forward, 0.5)
+    stack['stamped'].publish(TwistStamped())
+    first = stop_of(stack, start, ResetState.REASON_BASE_MOVED, process)
+    assert COMMANDED in first.reason_text, describe(first)        # the detail, not the reason
+    moved = [m for w, m in stack['watch'].since('gt', start) if not still(m)]
+    assert not moved, 'the base moved: only the stamped command was sent'
+
+
+def test_the_base_moved_during_a_reset_stops_it(stack):
+    """/cmd_vel alone (as another driver would): the base moves, odometry shows it."""
+    base_node_gone(stack)
+    start, _, process = reset_in_motion(stack, 'reset_moved')
+
+    def forward():
+        msg = Twist()
+        msg.linear.x = 0.1
+        return msg
+    send(stack['twist'], forward, 0.5)
+    stack['twist'].publish(Twist())
+    first = stop_of(stack, start, ResetState.REASON_BASE_MOVED, process)
+    assert COMMANDED not in first.reason_text and 'base moving; odometry' in first.reason_text, (
+        describe(first))
+    rest(stack['watch'], extra=0.5)
+
+
+def test_lost_odometry_during_a_reset_stops_it_and_then_refuses(stack):
+    """Runs last: the simulator's wheel odometry is killed; nothing restarts it."""
+    base_node_gone(stack)
+    resets = stack['resets']
+    start, _, process = reset_in_motion(stack, 'reset_odometry_lost')
+    environ = f"GZ_PARTITION={stack['env']['GZ_PARTITION']}"
+    pids = node_pids('wheel_odometry.py', environ=environ)
+    assert len(pids) == 1, pids
+    os.kill(pids[0], signal.SIGKILL)
+    stop_of(stack, start, ResetState.REASON_BASE_LOST, process)
+    assert not node_pids('wheel_odometry.py', environ=environ), 'the odometry was restarted'
+    before = resets.count()
+    pull = [phase(0.4), phase(1.5, right=PULL), phase(0.5)]
+    again, _, _ = play(stack, 'pull_without_odometry', pull)
+    _, refused = resets.wait(again, ResetState.STATE_REFUSED, 10.0, after=before)
+    assert refused.reason == ResetState.REASON_BASE_UNKNOWN, describe(refused)

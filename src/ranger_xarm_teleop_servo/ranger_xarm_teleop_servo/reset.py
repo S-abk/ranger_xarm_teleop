@@ -35,6 +35,14 @@ posture goes out, and the arm moves only while the stick stays held and the inpu
   until the goal has ended) and watches the joints until they rest. A goal whose answer did
   not come is unknown, not refused: it is stopped the same way. "Nothing moved" is said only
   when the joints were watched from before the goal went out and did not move.
+* **The base (G-16, G-19), only with base driving on.** The node judges the base itself from
+  odometry and the base command by the arm's rule (``base_rest.motion()``): a request is
+  refused unless that says at rest, at the press, all through the dwell and at its last cycle,
+  and a motion in progress (planning or moving) stops when it says anything else. That verdict
+  alone decides; why the base is not at rest only chooses the reason's words: a fresh command
+  or a sample over the thresholds is "moving", stale odometry or a gap that broke the
+  stillness is "unknown" (refused) or "lost" (stopped). Unknown is never rest, and no view of
+  the base at all is unknown.
 * **A goal given up is still watched.** A goal whose stop ended without it ever being seen
   ended (the server only ever answered that it knew no such goal) is kept by its id. If it
   turns up after all, accepted or listed as running, in whatever order and even after a newer
@@ -53,6 +61,7 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from ranger_xarm_teleop_bridge.joy_layout import AXIS_NAMES, BUTTON_NAMES
 
+from . import base_rest
 from .calls import JointWatch, STILL_RAD
 from .gate import frame_fault, Hold
 from .goal_stop import ACTIVE, GoalStop, TERMINAL
@@ -74,10 +83,12 @@ NONE = 0
 OFF, NOT_SIMULATION, ARMED, NOT_MOVEIT_OWNER, ARMED_UNKNOWN = 1, 2, 3, 4, 5
 RECORDING, REVIEW, EPISODE_UNKNOWN, WATCHDOG_ABSENT, MOVEIT_NOT_READY = 6, 7, 8, 9, 10
 PLAN_FAILED, START_IN_COLLISION, BUSY, JOINTS_UNKNOWN, BASE_DRIVE = 11, 12, 13, 14, 15
+BASE_MOVING, BASE_UNKNOWN = 16, 17
 REACHED, ALREADY_THERE = 20, 21
 RELEASED, INPUT_STALE, CONTROLLER_MISSING, SESSION_CHANGED, SEQ_BACKWARDS = 30, 31, 32, 33, 34
 TELEOP_ARMED, OWNER_CHANGED, EPISODE_STARTED, WATCHDOG_LOST, HEARTBEAT_LATE = 35, 36, 37, 38, 39
 CANCELLED_ELSEWHERE, MOVEIT_FAILED, NO_ANSWER, STATE_UNKNOWN = 40, 41, 42, 43
+BASE_MOVED, BASE_LOST = 44, 45
 
 REASON_TEXT = {
     NONE: '',
@@ -97,6 +108,9 @@ REASON_TEXT = {
     BUSY: 'the previous goal is still being stopped',
     JOINTS_UNKNOWN: 'no fresh joint state of the arm',
     BASE_DRIVE: 'the left grip (hold to drive the base) is held: release it first',
+    BASE_MOVING: ('the base is not at rest (moving, commanded, or not yet still for the rest '
+                  'window): wait, then pull again'),
+    BASE_UNKNOWN: 'no fresh odometry of the base: its motion is unknown',
     REACHED: 'the arm reached the posture',
     ALREADY_THERE: 'the arm was already at the posture; no goal was sent',
     RELEASED: 'the control was released',
@@ -113,10 +127,14 @@ REASON_TEXT = {
     MOVEIT_FAILED: 'move_group ended the goal with an error',
     NO_ANSWER: 'move_group did not answer in time',
     STATE_UNKNOWN: 'a state the motion depends on went stale',
+    BASE_MOVED: 'the base moved or was commanded during the motion',
+    BASE_LOST: "the base's odometry went stale during the motion",
 }
 
 # What a stall of this node can make it see first when it runs again (``_heartbeat_late``).
-STALL_REASONS = (INPUT_STALE, CANCELLED_ELSEWHERE, NO_ANSWER, WATCHDOG_LOST)
+# BASE_LOST: the watchdog's heartbeat limit (0.2 s) is the odometry's freshness limit, so a stall
+# that makes the watchdog cancel also makes this node's odometry stale or late.
+STALL_REASONS = (INPUT_STALE, CANCELLED_ELSEWHERE, NO_ANSWER, WATCHDOG_LOST, BASE_LOST)
 
 # ResetState.EVENT_*.
 EVENT_NONE, EVENT_START, EVENT_ARRIVED, EVENT_REFUSED, EVENT_STOPPED, EVENT_RELEASED = range(6)
@@ -204,6 +222,76 @@ class Params:
 
 
 @dataclass(frozen=True)
+class BaseView:
+    """
+    The base as this node reads it from its own odometry and base command (G-16, G-19).
+
+    ``state`` is ``base_rest.motion()`` of the node's own watches and is the only thing that
+    decides. The rest is for the reason's words: ``commanded`` (a fresh nonzero command),
+    ``restart`` and ``gap_s`` (``RestWatch``'s record of why stillness last restarted), and the
+    newest odometry (speed m/s, turning rate rad/s, age s).
+    """
+
+    state: int
+    commanded: bool = False
+    restart: Optional[str] = None
+    gap_s: Optional[float] = None
+    speed: float = math.nan
+    turn: float = math.nan
+    age: float = math.inf
+
+
+def _odometry_lost(view: BaseView) -> bool:
+    """Return True when the words are "odometry", not "motion": stale, or a gap broke stillness."""
+    if view.state == base_rest.UNKNOWN:
+        return True
+    return not view.commanded and view.restart == base_rest.RESTART_GAP
+
+
+def base_refusal(view: Optional[BaseView]) -> int:
+    """Return why the base refuses a start (BASE_MOVING, BASE_UNKNOWN) or NONE at rest."""
+    if view is None:
+        return BASE_UNKNOWN                         # no view of the base: unknown, never rest
+    if view.state == base_rest.AT_REST:
+        return NONE
+    return BASE_UNKNOWN if _odometry_lost(view) else BASE_MOVING
+
+
+def base_fault(view: Optional[BaseView]) -> int:
+    """Return why the base stops a motion in progress (BASE_MOVED, BASE_LOST) or NONE."""
+    if view is None:
+        return BASE_LOST
+    if view.state == base_rest.AT_REST:
+        return NONE
+    return BASE_LOST if _odometry_lost(view) else BASE_MOVED
+
+
+def base_words(view: Optional[BaseView]) -> str:
+    """Return the base view in words for the detail (log and reason_text)."""
+    if view is None:
+        return 'no reading of the base'
+    if view.state in (base_rest.AT_REST, base_rest.MOVING, base_rest.UNKNOWN):
+        words = [f'base {base_rest.REST_NAMES[view.state].lower().replace("_", " ")}']
+    else:
+        words = [f'base state {view.state}']
+    if math.isinf(view.age):
+        words.append('no odometry yet')
+    elif view.state == base_rest.UNKNOWN:
+        words.append(f'odometry stale for {view.age:.2f} s')
+    else:
+        words.append(f'odometry {view.speed:.3f} m/s, {view.turn:.3f} rad/s, '
+                     f'{view.age:.2f} s old')
+    if view.commanded:
+        words.append('commanded')
+    if view.restart == base_rest.RESTART_GAP and view.gap_s is not None:
+        words.append(f'odometry stale for {view.gap_s:.2f} s broke its stillness')
+    elif (view.restart == base_rest.RESTART_MOTION and view.state == base_rest.MOVING
+          and not view.commanded):
+        words.append('moving or not yet still for the window')
+    return '; '.join(words)
+
+
+@dataclass(frozen=True)
 class World:
     """What the node knows at a cycle besides the input. Freshness is judged by the node."""
 
@@ -221,6 +309,7 @@ class World:
     watchdog_goal: bytes = bytes(16)    # the goal it is cancelling or last cancelled
     moveit_ready: bool = False          # move_group's action and cancel path did a round trip
     joints: Optional[Tuple[float, ...]] = None      # fresh arm joint positions
+    base: Optional[BaseView] = None     # G-16: read only with base driving on; None is unknown
 
 
 def refusal(world: World, absent_after_s: float = NO_TELEOP_AFTER_S) -> int:
@@ -330,6 +419,7 @@ class Reset:
         self.need_release = True            # a start needs the stick seen released first
         self.dwell_since: Optional[float] = None
         self.dwell_refusal = NONE           # the first refusal seen during the dwell
+        self.dwell_detail = ''              # its words (the base's reading), if any
         # The goal.
         self.goal_id: Optional[bytes] = None
         self.goal_out = False
@@ -379,10 +469,19 @@ class Reset:
         return NONE, self.last.stick
 
     def _refusal(self, world: World) -> int:
-        """Return why a reset may not start now: the left grip (G-19), then the world."""
+        """Return why a reset may not start now: the left grip (G-19), the world, the base."""
         if self.params.base_driving and self.last is not None and self.last.left_grip:
             return BASE_DRIVE
-        return refusal(world, self.params.absent_after_s)
+        why = refusal(world, self.params.absent_after_s)
+        if why == NONE and self.params.base_driving:
+            why = base_refusal(world.base)              # G-16: last, "wait" after the rest
+        return why
+
+    def _latch_refusal(self, world: World) -> None:
+        """Keep the first refusal seen during the dwell, with the base's words for its own."""
+        self.dwell_refusal = self._refusal(world)
+        self.dwell_detail = (base_words(world.base)
+                             if self.dwell_refusal in (BASE_MOVING, BASE_UNKNOWN) else '')
 
     def on_joints(self, when: float, positions) -> None:
         """Take one joint state (a mapping of joint name to position)."""
@@ -568,7 +667,7 @@ class Reset:
         if broken == NONE and not self.need_release and stick >= self.params.press_threshold:
             self.state, self.reason, self.detail = WAITING, NONE, ''
             self.dwell_since = now
-            self.dwell_refusal = self._refusal(world)
+            self._latch_refusal(world)
             return self._dwell(now, world, True)
         return None
 
@@ -578,7 +677,7 @@ class Reset:
             self.need_release = True
             return None
         if self.dwell_refusal == NONE:
-            self.dwell_refusal = self._refusal(world)
+            self._latch_refusal(world)
         if now - self.dwell_since < self.params.dwell_s:
             return None
         self.need_release = True                        # whatever happens, a new press next
@@ -586,7 +685,7 @@ class Reset:
         if why == NONE and self.orphan_active():
             why = BUSY
         if why != NONE:
-            self._end(REFUSED, why, now)
+            self._end(REFUSED, why, now, self.dwell_detail if why == self.dwell_refusal else '')
             return None
         if all(abs(a - b) <= self.params.at_posture_rad
                for a, b in zip(world.joints, self.target)):
@@ -616,6 +715,13 @@ class Reset:
         if fault != NONE:
             self._begin_stop(now, fault)
             return
+        # G-16: after the input, the release and the world's stops; before the checks on
+        # move_group's answer and result.
+        if self.params.base_driving:
+            fault = base_fault(world.base)
+            if fault != NONE:
+                self._begin_stop(now, fault, base_words(world.base))
+                return
         if self.answer is None and now - self.sent_at >= self.params.goal_answer_s:
             self._begin_stop(now, NO_ANSWER, 'no answer to the goal within '
                              f'{self.params.goal_answer_s:g} s')

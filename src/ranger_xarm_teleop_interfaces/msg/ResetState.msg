@@ -33,6 +33,10 @@ uint8 REASON_START_IN_COLLISION = 12    # MoveIt considers the posture in collis
 uint8 REASON_BUSY = 13                  # the previous goal is still being stopped
 uint8 REASON_JOINTS_UNKNOWN = 14        # no fresh joint state of the arm
 uint8 REASON_BASE_DRIVE = 15            # the left grip (hold to drive the base) is held (G-19)
+uint8 REASON_BASE_MOVING = 16           # base driving on: the base is moving or commanded, or not yet
+                                        # still for the rest window, by this node's odometry (G-16)
+uint8 REASON_BASE_UNKNOWN = 17          # base driving on: no fresh odometry of the base (or a gap broke
+                                        # its stillness): its motion is unknown (G-16)
 # Arrival:
 uint8 REASON_REACHED = 20               # the plan was executed to the posture
 uint8 REASON_ALREADY_THERE = 21         # the arm was already at the posture; nothing was sent
@@ -51,6 +55,8 @@ uint8 REASON_CANCELLED_ELSEWHERE = 40   # the goal was cancelled by someone else
 uint8 REASON_MOVEIT_FAILED = 41         # move_group ended the goal with an error; see moveit_error_code
 uint8 REASON_NO_ANSWER = 42             # move_group did not answer the goal or its result in time
 uint8 REASON_STATE_UNKNOWN = 43         # a state the motion depends on went stale (owner, teleop, episode)
+uint8 REASON_BASE_MOVED = 44            # base driving on: the base moved or was commanded during the motion
+uint8 REASON_BASE_LOST = 45             # base driving on: the base's odometry went stale during the motion
 uint8 reason
 string reason_text                      # plain words, for the log
 

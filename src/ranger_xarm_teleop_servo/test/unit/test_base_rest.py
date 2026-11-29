@@ -20,6 +20,7 @@ import pytest
 from ranger_xarm_teleop_servo.base_rest import (AT_REST, CommandWatch, HeadingWatch, motion,
                                                 MOVING, RestParams, RestWatch, UNKNOWN,
                                                 yaw_difference)
+from ranger_xarm_teleop_servo.base_rest import RESTART_GAP, RESTART_MOTION
 
 DT = 0.007                                  # about the simulated odometry's period
 
@@ -177,3 +178,55 @@ def test_a_fresh_nonzero_command_counts_as_moving_for_the_arm():
     c.on_command(t + 0.2, 0.0, 0.0, 0.0)
     assert not c.commanded(t + 0.2)
     assert motion(RestWatch(), c, t) == UNKNOWN          # no odometry stays unknown
+
+
+# ---- the read-only record of why stillness restarted (resetrest): never part of the verdict ----
+
+def test_no_record_before_motion_or_a_gap():
+    w = RestWatch()
+    assert w.restart is None and w.restart_gap_s is None
+    t = feed(w, 0.0, 1.0)
+    assert w.state(t) == AT_REST and w.restart is None
+
+
+def test_a_sample_over_the_thresholds_is_recorded_as_motion():
+    w = RestWatch()
+    t = feed(w, 0.0, 1.0)
+    t = feed(w, t, 0.05, v=0.05)
+    t = feed(w, t, 0.1)
+    assert w.state(t) == MOVING and w.restart == RESTART_MOTION and w.restart_gap_s is None
+
+
+def test_a_gap_that_breaks_stillness_is_recorded_with_its_length():
+    w = RestWatch()
+    t = feed(w, 0.0, 1.0)
+    last = t - DT
+    t += 0.3
+    t = feed(w, t, 0.05)
+    assert w.state(t) == MOVING and w.restart == RESTART_GAP
+    assert w.restart_gap_s == pytest.approx(t - 0.05 - last, abs=DT)
+    t = feed(w, t, 0.3)
+    assert w.state(t) == AT_REST                # the record does not change the verdict
+
+
+def test_a_gap_within_the_freshness_limit_is_no_restart():
+    w = RestWatch()
+    t = feed(w, 0.0, 1.0)
+    t = feed(w, t + 0.15, 0.05)
+    assert w.state(t) == AT_REST and w.restart is None
+
+
+def test_motion_then_a_gap_stays_motion():
+    w = RestWatch()
+    t = feed(w, 0.0, 0.5, v=0.1)
+    t = feed(w, t + 0.4, 0.05)
+    assert w.state(t) == MOVING and w.restart == RESTART_MOTION
+
+
+def test_the_record_is_cleared_once_a_whole_window_is_still_again():
+    w = RestWatch()
+    t = feed(w, 0.0, 1.0)
+    t = feed(w, t + 0.3, 0.05)
+    assert w.restart == RESTART_GAP
+    t = feed(w, t, 0.3)
+    assert w.state(t) == AT_REST and w.restart is None and w.restart_gap_s is None
