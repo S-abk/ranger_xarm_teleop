@@ -210,7 +210,11 @@ def test_parameters_are_the_manual_launchs(session, tmp_path):
 def test_stop_during_an_episode_marks_it_interrupted_and_leaves_nothing(session):
     probe, env, launcher = session['probe'], session['env'], session['launcher']
     probe.move_to(READY)
-    fixture = fixture_file(str(session['tmp']), 'episodes_ten')
+    # The launcher is session-ready only at the bridge's first statistics line with frames
+    # (every 5 s), so the stop below can come several seconds after the episode started. The
+    # recording is the first episode of episodes_ten without its stop at +4.2 s: the episode
+    # stays open until 120 s, past every wait below.
+    fixture = fixture_file(str(session['tmp']), 'episode_open')
     start = time.monotonic()
     quest = Process([sys.executable, FAKE_QUEST, fixture, '--url', f'ws://127.0.0.1:{PORT}/ws'],
                     env, str(session['tmp'] / 'fake_quest.log'))
@@ -220,6 +224,12 @@ def test_stop_during_an_episode_marks_it_interrupted_and_leaves_nothing(session)
         before_stop = graph_nodes(probe, settle=0.5)
         assert before_stop == session['at_ready'], 'a node joined or left after stack ready'
         state = launcher.state()
+        latest = probe.episode_state()
+        names = {EpisodeState.STATE_NOT_READY: 'not ready', EpisodeState.STATE_IDLE: 'idle',
+                 EpisodeState.STATE_REVIEW: 'review'}
+        assert latest.state == EpisodeState.STATE_RECORDING, (
+            'the episode was no longer recording just before the stop (state '
+            f'{names.get(latest.state, latest.state)}): the stop could not show an interruption')
         code, out = tool(env, 'stop')
     finally:
         quest.stop()
