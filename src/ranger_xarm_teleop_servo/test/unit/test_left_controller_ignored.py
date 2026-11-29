@@ -53,7 +53,8 @@ def write(path, lines):
     return str(path)
 
 
-@pytest.mark.parametrize('name', ['episode_marks_engaged', 'episode_disarm', 'episodes_ten'])
+@pytest.mark.parametrize('name', ['episode_marks_engaged', 'episode_disarm', 'episodes_ten',
+                                  'episode_open'])
 def test_left_buttons_leave_the_gate_bit_identical(name, tmp_path):
     lines = generated(name)
     assert any('"left"' in text for text in lines)
@@ -74,3 +75,21 @@ def test_the_fixtures_press_every_episode_input():
     assert any(h['buttons'][4]['p'] for h in left)            # X
     assert any(h['buttons'][5]['p'] for h in left)            # Y
     assert any(h['buttons'][0]['v'] > 0.6 for h in left)      # left trigger
+
+
+def test_the_open_episode_is_episodes_tens_first_without_its_stop():
+    """The session test's recording: the same input as episodes_ten up to its first stop."""
+    def x_pressed(text):
+        return json.loads(text)['msg']['controllers']['left']['buttons'][4]['p']
+
+    def y_pressed(text):
+        return json.loads(text)['msg']['controllers']['left']['buttons'][5]['p']
+
+    ten, open_ = generated('episodes_ten'), generated('episode_open')
+    stop = round(5.7 * 90)                  # episodes_ten's first stop: X at 1.5 + 4.2 s
+    assert x_pressed(ten[stop]) and not x_pressed(ten[stop - 1])
+    assert open_[:stop] == ten[:stop]
+    presses = [i / 90 for i in range(1, len(open_))
+               if x_pressed(open_[i]) and not x_pressed(open_[i - 1])]
+    assert presses == [1.5, 120.0]          # start, and the recording's own stop at its end
+    assert not any(y_pressed(text) for text in open_)

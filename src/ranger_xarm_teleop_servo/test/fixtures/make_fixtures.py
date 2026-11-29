@@ -642,6 +642,45 @@ def episodes_ten() -> List[str]:
     return record(starts[-1] + EPISODE_PERIOD, motion, grip, change)
 
 
+OPEN_EPISODE_START = 1.5
+OPEN_EPISODE_STOP = 120.0
+
+
+def episode_open() -> List[str]:
+    """
+    One episode that stays open: the first episode of ``episodes_ten`` without its stop.
+
+    Frame for frame ``episodes_ten`` before the press that stops its first episode (5.7 s):
+    calibrate and arm, X (start) at 1.5 s, the clutch held 2.1-5.3 s with the hand 70 mm out
+    along x and back, the right trigger closing the gripper at 2.5 s and opening it at 4.1 s,
+    the left trigger marking at 3.3 s. Then the hands rest and the episode stays open until X
+    (stop) at 120.0 s, with no Y: a stop that has not come by then finds the episode in review,
+    not recording. 120.5 s in all.
+    """
+    def motion(t: float) -> Tuple[Vec, Quat]:
+        if t < OPEN_EPISODE_START:
+            return START, HELD
+        u = t - OPEN_EPISODE_START
+        d = 0.07 * (smooth(u, 0.9, 1.0) - smooth(u, 2.3, 1.0))
+        dx, dy, dz = (d * c for c in EPISODE_DIRECTIONS[0])
+        return at_offset(dx, dy, dz), qmul(yaw(CAL_YAW_DEG + 0.0), TILT)
+
+    def grip(t: float) -> bool:
+        return t >= OPEN_EPISODE_START and 0.6 <= t - OPEN_EPISODE_START < 3.8
+
+    def change(i: int, t: float, right: Dict[str, Any]) -> Optional[str]:
+        if t < OPEN_EPISODE_START:
+            return line(i, right, viewer(), left=left_hand())
+        u = t - OPEN_EPISODE_START
+        trig = ramp(u, [(1.0, 0.0), (1.05, 1.0), (2.6, 1.0), (2.65, 0.0)])
+        if trig:
+            right['buttons'] = buttons(right['buttons'][1]['p'], False, False, trig)
+        x = within(u, [(0.0, 0.15)]) or within(t, [(OPEN_EPISODE_STOP, OPEN_EPISODE_STOP + 0.15)])
+        left = left_hand(x=x, trigger=0.8 if 1.8 <= u < 2.0 else 0.0)
+        return line(i, right, viewer(), left=left)
+    return record(OPEN_EPISODE_STOP + 0.5, motion, grip, change)
+
+
 def episode_marks_engaged() -> List[str]:
     """
     Every episode press while the clutch is held and the hand moving (INV-1 of recording).
