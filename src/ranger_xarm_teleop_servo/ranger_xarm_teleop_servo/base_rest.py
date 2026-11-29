@@ -22,8 +22,14 @@ node that has died cannot report a rest.
   ``linear_mps`` and a turning rate of at most ``turn_rps``, there are at least
   ``min_samples`` of them, and the newest arrived no more than ``fresh_s`` ago. Ages are taken
   on arrival (monotonic). Measured in Gazebo (base task, step 1): with no command the wheel
-  odometry reads exactly zero, also during arm strokes with the base free to move; a stop from
-  the caps comes to rest by ground truth 0.11 to 0.24 s after the zero.
+  odometry reads zero, also during arm strokes with the base free to move (simulated, not
+  exactly zero: at most 8.5e-14 m/s and 4.6e-11 rad/s while a reset moved the arm after a
+  drive, resetrest task); a stop from the caps comes to rest by ground truth 0.11 to 0.24 s
+  after the zero.
+* **Why stillness restarted** (a read-only record, for the words only): a sample over the
+  thresholds (``RESTART_MOTION``), or an arrival gap longer than ``fresh_s`` that broke a run
+  of stillness (``RESTART_GAP``, with the gap), cleared once a whole window is still again. It
+  never changes the verdict.
 * **Unknown:** no odometry, or none fresh. Neither node takes an unknown base for a resting one.
 * **Turn since the calibration** (``HeadingWatch``): the calibration's heading is relative to
   the arm base, which rides on the vehicle, so a turn of the base turns every later mapping. The
@@ -41,6 +47,8 @@ from typing import Deque, Optional
 
 AT_REST, MOVING, UNKNOWN = 0, 1, 2
 REST_NAMES = ('AT_REST', 'MOVING', 'UNKNOWN')
+# Why the newest run of stillness started (``RestWatch.restart``): None before any sample.
+RESTART_MOTION, RESTART_GAP = 'motion', 'gap'
 
 
 @dataclass(frozen=True)
@@ -74,6 +82,9 @@ class RestWatch:
         self.newest: Optional[float] = None
         self.still_since: Optional[float] = None    # first still sample of an unbroken run
         self.yaw: Optional[float] = None            # newest odometry yaw, rad
+        # Read-only record of why stillness last restarted; never part of the verdict.
+        self.restart: Optional[str] = None          # RESTART_MOTION, RESTART_GAP or None
+        self.restart_gap_s: Optional[float] = None  # the arrival gap, when that was the cause
 
     def add(self, arrival: float, vx: float, vy: float, wz: float,
             yaw: Optional[float] = None) -> None:
@@ -86,13 +97,18 @@ class RestWatch:
         gap = self.newest is None or arrival - self.newest > self.params.fresh_s
         if not still:
             self.still_since = None
+            self.restart, self.restart_gap_s = RESTART_MOTION, None
         elif self.still_since is None or gap:
+            if self.still_since is not None:    # still before: only the gap broke the run
+                self.restart, self.restart_gap_s = RESTART_GAP, arrival - self.newest
             self.still_since = arrival      # a run of stillness starts (again, after a gap)
         self._arrivals.append(arrival)
         self.newest = arrival
         self.yaw = yaw if yaw is not None and math.isfinite(yaw) else None
         while self._arrivals and self._arrivals[0] < arrival - self.params.window_s:
             self._arrivals.popleft()
+        if self.still_since is not None and arrival - self.still_since >= self.params.window_s:
+            self.restart, self.restart_gap_s = None, None   # a whole window still: done with it
 
     def age(self, now: float) -> float:
         """Return seconds since the newest sample arrived (inf when none)."""

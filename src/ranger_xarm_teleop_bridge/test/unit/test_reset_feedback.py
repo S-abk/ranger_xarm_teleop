@@ -360,3 +360,28 @@ def test_unknown_codes_in_the_body_are_named_not_crashed():
     snap = Snapshot(reset_valid=True, reset_age=0.0, reset_state=77, reset_reason=88)
     r = json.loads(body(snap))['reset']
     assert r['state'] == 'UNKNOWN_77' and r['reason'] == 'UNKNOWN_88'
+
+
+# ---- the base (G-16, G-19; resetrest): their own tables, as BASE_DRIVE ----
+
+BASE_WORDS = [
+    (2, 'BASE_MOVING', 'Reset refused: base still moving. Wait, pull again'),
+    (2, 'BASE_UNKNOWN', 'Reset refused: base odometry lost'),
+    (6, 'BASE_MOVED', 'Reset stopped: the base moved'),
+    (6, 'BASE_LOST', 'Reset stopped: base odometry lost'),
+]
+
+
+@pytest.mark.parametrize('state,reason,words', BASE_WORDS)
+def test_wording_of_the_base_reasons(state, reason, words):
+    assert text(state, CODE[reason], age=1.0) == words + ' (1 s ago)'
+
+
+def test_the_base_reasons_have_their_own_tables_and_every_reason_a_wording():
+    assert {r for r in rf.REASON_NAMES.values() if 15 <= CODE[r] <= 17} == set(
+        rf.BASE_REFUSED_TEXT)
+    assert {r for r in rf.REASON_NAMES.values() if 44 <= CODE[r] <= 45} == set(
+        rf.BASE_STOPPED_TEXT)
+    worded = (set(rf.REFUSED_TEXT) | set(rf.BASE_REFUSED_TEXT) | set(rf.STOPPED_TEXT)
+              | set(rf.BASE_STOPPED_TEXT) | set(rf.ARRIVED_TEXT))
+    assert set(rf.REASON_NAMES.values()) - {'NONE'} == worded

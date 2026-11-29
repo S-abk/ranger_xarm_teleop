@@ -752,12 +752,29 @@ the safety gate: driving the base is hold-to-drive.
   (simulation file: 5) since the calibration, by odometry, the clutch is refused until you
   press A again; a turn commanded while odometry was missing does the same. Driving straight
   or sideways keeps the calibration.
-- **The reset and the base:** the return to the ready posture is refused while the left grip
-  is held, and a pull back on the right stick never turns the base. It does not wait for the
-  base to have been at rest for 2 s, which the robot workspace asks of every MoveIt motion with
-  the base running. In simulation (the description's estimated masses) the base came to rest
-  0.17-0.40 s after the zero command when stopped by a release or a stop trigger, before the
-  reset's 0.5 s dwell ends.
+- **The reset and the base:** with base driving on, the return to the ready posture starts
+  only with the base at rest, judged by the reset node itself from `/odom` by the arm's rule
+  (still for 0.3 s below 0.01 m/s and 0.02 rad/s, newest sample at most 0.2 s old; a nonzero
+  `/teleop/base/cmd_vel` at most 0.1 s old counts as moving). A pull while the base is moving
+  or commanded is refused ("base still moving": wait, then pull again); without fresh odometry
+  it is refused ("base odometry lost"). A base that moves, is commanded or loses its odometry
+  while the arm plans or moves stops the reset. The left grip still refuses as before, and a
+  pull back on the right stick never turns the base. Only `/teleop/base/cmd_vel` is read as a
+  command: another driver on `/cmd_vel` shows only through odometry (a known limit, as for the
+  arm's clutch).
+  - Simulated (Gazebo, this stack, real-time factor 0.35 to 0.83): the rule reads rest 0.48 to
+    1.08 s after the zero command; the base itself stops 0.13 to 0.41 s of simulated time
+    after it, longer in wall time when the simulator runs slow.
+  - Measured on a real base (the driver's recordings): at rest 0.7 to 0.8 s after a zero from
+    0.05 m/s and 1.1 to 1.3 s from 0.20 m/s forward, with about 2 cm of roll-back. Expect a
+    refusal for about 1 to 1.6 s after releasing the left grip (an estimate: the measured stop
+    plus the 0.3 s window).
+  - The robot workspace asks for MoveIt motion only 2 s after the base stops. That was shown
+    for its obstacle map, which this stack refuses to start; it applies whenever the map is
+    used. This stack's rule is the arm's 0.3 s.
+  - Not shown: whether a real base's odometry stays at zero while the arm moves (in Gazebo it
+    reads below 1e-10). If it does not, a reset on a real base would be stopped by its own
+    motion.
 - **MoveIt with the base driven:** `teleop_sim.launch.py base:=true` starts move_group for a
   driven base (`ranger_xarm_isaac` `moveit.launch.py drive_base:=true`, and no other argument).
   move_group then loads `ranger_xarm_mobile_base_wheels.srdf`: the shipped SRDF, plus a planar
