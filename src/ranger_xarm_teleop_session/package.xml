@@ -4,7 +4,7 @@
   <name>ranger_xarm_teleop_session</name>
   <version>0.1.0</version>
   <description>One command to start a teleoperation session for a deployment profile (the manual sequence's own launch files, in order), check that everything needed is in place, and stop it cleanly.</description>
-  <maintainer email="solanrewaju2020@fau.edu">Shuaib Olanrewaju</maintainer>
+  <maintainer email="117982032+S-abk@users.noreply.github.com">Shuaib Olanrewaju</maintainer>
   <license>Apache-2.0</license>
 
   <exec_depend>ranger_xarm_teleop_interfaces</exec_depend>

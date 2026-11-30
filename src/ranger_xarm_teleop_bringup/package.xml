@@ -4,7 +4,7 @@
   <name>ranger_xarm_teleop_bringup</name>
   <version>0.1.0</version>
   <description>Launch files and configuration for teleoperating the arm through MoveIt Servo: mock execution and simulator paths, the teleop trajectory controller and the simulation-only limit values.</description>
-  <maintainer email="solanrewaju2020@fau.edu">Shuaib Olanrewaju</maintainer>
+  <maintainer email="117982032+S-abk@users.noreply.github.com">Shuaib Olanrewaju</maintainer>
   <license>Apache-2.0</license>
 
   <exec_depend>ranger_xarm_teleop_servo</exec_depend>
