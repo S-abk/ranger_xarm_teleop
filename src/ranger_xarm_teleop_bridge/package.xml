@@ -4,7 +4,7 @@
   <name>ranger_xarm_teleop_bridge</name>
   <version>0.1.0</version>
   <description>Bridge from the vr-teleop-kit WebSocket relay (Meta Quest 3, WebXR) to the /teleop/input/* topics, with JSONL recording, replay and analysis.</description>
-  <maintainer email="solanrewaju2020@fau.edu">Shuaib Olanrewaju</maintainer>
+  <maintainer email="117982032+S-abk@users.noreply.github.com">Shuaib Olanrewaju</maintainer>
   <license>Apache-2.0</license>
 
   <depend>ranger_xarm_teleop_interfaces</depend>

@@ -28,7 +28,7 @@ setup(
     install_requires=['setuptools'],
     zip_safe=True,
     maintainer='Shuaib Olanrewaju',
-    maintainer_email='solanrewaju2020@fau.edu',
+    maintainer_email='117982032+S-abk@users.noreply.github.com',
     description='Teleop servo node, safety gate and command mux for the arm.',
     license='Apache-2.0',
     tests_require=['pytest'],
